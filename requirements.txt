@@ -1,0 +1,7 @@
+pandas
+openpyxl
+pypdf
+pypdfium2
+rapidocr-onnxruntime
+python-docx
+fpdf2
