@@ -1,8 +1,0 @@
-pandas
-openpyxl
-numpy
-pypdf
-pypdfium2
-Pillow
-python-docx
-fpdf
