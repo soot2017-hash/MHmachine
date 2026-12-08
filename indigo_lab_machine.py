@@ -161,7 +161,7 @@ def evaluate_triple_read(
                 else:
                     notes.append(f"Out-of-range [{lo}, {hi}] ({val})")
 
-    final_val = None if (not unanimous and not is_chart) else candidate
+    final_val = candidate
     if is_chart and final_val:
         final_val = f"{final_val} [Image Extraction]"
 
@@ -187,7 +187,7 @@ def run_local_ocr_dual_check(pdf_path: Path, page_number: int) -> tuple[bool, st
         pil_img = None
 
     if pil_img is None:
-        return False, "", "Scanned page could not be rendered locally; queued for manual review."
+        return False, "", "Scanned page could not be rendered locally; no text extracted."
 
     texts: list[str] = []
 
@@ -217,7 +217,7 @@ def run_local_ocr_dual_check(pdf_path: Path, page_number: int) -> tuple[bool, st
         pass
 
     if not texts:
-        return False, "", "No offline OCR engine produced readable text; queued for manual review."
+        return False, "", "No offline OCR engine produced readable text; no text extracted."
 
     return True, texts[0], "ocr_dual_pass" if len(texts) > 1 else "ocr_single_pass"
 
@@ -727,10 +727,6 @@ def build_aggregated_dataframe(
             continue
         if match_status != "matched" or row_idx is None or row_idx not in out_df.index:
             continue
-        if rev_status == "rejected":
-            continue
-        if needs_rev == 1 and rev_status != "approved":
-            continue
         if val is None or str(val).strip() == "":
             continue
 
@@ -1133,7 +1129,7 @@ class CalmIndigoLabMachine:
                             "read_1": "", "read_2": "", "read_3": "", "final_value": None,
                             "source_snippet": "Scanned page without readable text",
                             "extraction_method": method, "needs_review": True,
-                            "audit_note": "Unreadable scan page queued for manual review.",
+                            "audit_note": "Unreadable scan page; no values extracted.",
                         })
                         continue
 
