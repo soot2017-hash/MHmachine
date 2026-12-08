@@ -14,6 +14,8 @@ from typing import Any, Optional
 
 import pandas as pd
 
+from ocr_pipeline import run_ocr_pipeline
+
 # ==============================================================================
 # 1. SELECTIVE CATALOG & VALIDATION RULES (ENGLISH UI / INTERNAL AUDIT)
 # ==============================================================================
@@ -855,7 +857,7 @@ class CalmIndigoLabMachine:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Clinical Lab Data Studio")
-        self.root.geometry("640x430")
+        self.root.geometry("640x470")
         self.root.resizable(False, False)
         self.root.configure(bg=self.BG_DEEP_INDIGO)
 
@@ -870,6 +872,7 @@ class CalmIndigoLabMachine:
         self.excel_var = tk.StringVar(value="No patient file selected")
         self.pdf_var = tk.StringVar(value="No PDF folder selected")
         self.format_var = tk.StringVar(value="Excel (.xlsx)")
+        self.ocr_pipeline_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Ready")
 
         self.col_vars: dict[str, tk.BooleanVar] = {
@@ -1019,6 +1022,18 @@ class CalmIndigoLabMachine:
         footer = tk.Frame(self.root, bg=self.BG_DEEP_INDIGO)
         footer.pack(fill="x", padx=24, pady=(10, 8))
 
+        tk.Checkbutton(
+            footer,
+            text="OCR Pipeline",
+            variable=self.ocr_pipeline_var,
+            bg=self.BG_DEEP_INDIGO,
+            fg=self.FG_LIGHT,
+            selectcolor=self.BG_PANEL_INDIGO,
+            activebackground=self.BG_DEEP_INDIGO,
+            activeforeground=self.FG_LIGHT,
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 12))
+
         tk.Label(footer, text="Output Format:", bg=self.BG_DEEP_INDIGO, fg=self.FG_LIGHT, font=("Segoe UI", 9, "bold")).pack(side="left")
         ttk.Combobox(
             footer,
@@ -1074,9 +1089,10 @@ class CalmIndigoLabMachine:
             return
 
         self.status_var.set("Processing...")
-        threading.Thread(target=self._execute_background, args=(selected,), daemon=True).start()
+        use_ocr_pipeline = self.ocr_pipeline_var.get()
+        threading.Thread(target=self._execute_background, args=(selected, use_ocr_pipeline), daemon=True).start()
 
-    def _execute_background(self, selected_cols: list[str]) -> None:
+    def _execute_background(self, selected_cols: list[str], use_ocr_pipeline: bool = False) -> None:
         try:
             assert self.excel_path is not None and self.pdf_dir is not None
             self.db.clear_all()
@@ -1092,7 +1108,10 @@ class CalmIndigoLabMachine:
 
             for pdf_file in sorted(self.pdf_dir.glob("*.pdf")):
                 sha = hashlib.sha256(pdf_file.read_bytes()).hexdigest()
-                pages = read_pdf_with_ocr_fallback(pdf_file)
+                if use_ocr_pipeline:
+                    pages = run_ocr_pipeline(pdf_file)
+                else:
+                    pages = read_pdf_with_ocr_fallback(pdf_file)
 
                 doc_acc: Optional[str] = None
                 doc_name: Optional[str] = None
