@@ -41,7 +41,7 @@ jobs:
           $pyi = @("--onedir", "--windowed", "--name", "MHmachine-Win7", "--clean", "--collect-all", "rapidocr_onnxruntime")
           Get-ChildItem "ucrt\*.dll" | ForEach-Object { $pyi += @("--add-binary", "$($_.FullName);.") }
           $pyi += "launcher_win7.py"
-          $pyi = @("--onedir", "--windowed", "--name", "MHmachine-Win7", "--clean", "--collect-all", "rapidocr_onnxruntime")
+          pyinstaller @pyi
           $toc = Get-ChildItem -Recurse -Filter "*.toc" build | Select-String -Pattern "ucrtbase" -List
           if (-not $toc) { Write-Error "ucrtbase.dll was not bundled"; exit 1 }
           Write-Host "UCRT bundled OK"
