@@ -24,24 +24,27 @@ jobs:
           pip install --no-deps rapidocr-onnxruntime==1.3.25
           pip install pyinstaller==5.13.2
 
+      - name: Install UPX compressor
+        run: choco install upx -y --no-progress
+
       - name: Bundle Universal CRT DLLs (for Windows 7 without KB2999226)
         run: |
-          $ucrt = "C:\Program Files (x86)\Windows Kits\10\Redist\ucrt\DLLs\x64"
+          $ucrt = "C:\Program Files (x86)\Windows Kits\10\Redist\ucrt\DLLs\x86"
           if (-not (Test-Path $ucrt)) { Write-Error "UCRT redistributable DLLs not found on runner"; exit 1 }
           New-Item -ItemType Directory -Force -Path ucrt | Out-Null
           Copy-Item "$ucrt\*" ucrt\
           Get-ChildItem ucrt | Select-Object Name, Length
 
-      - name: Build executable (Win7 target, self-contained runtime)
+      - name: Build executable (Win7 target, fast-start onedir, self-contained runtime)
         shell: pwsh
         run: |
-          $args = @("--onefile", "--windowed", "--name", "MHmachine-Win7", "--clean", "--collect-all", "rapidocr_onnxruntime")
-          Get-ChildItem "ucrt\*.dll" | ForEach-Object { $args += @("--add-binary", "$($_.FullName);.") }
-          $args += "indigo_lab_machine.py"
-          pyinstaller @args
+          $pyi = @("--onedir", "--windowed", "--name", "MHmachine-Win7", "--clean", "--collect-all", "rapidocr_onnxruntime")
+          Get-ChildItem "ucrt\*.dll" | ForEach-Object { $pyi += @("--add-binary", "$($_.FullName);.") }
+          $pyi += "indigo_lab_machine.py"
+          pyinstaller @pyi
           $toc = Get-ChildItem -Recurse -Filter "*.toc" build | Select-String -Pattern "ucrtbase" -List
           if (-not $toc) { Write-Error "ucrtbase.dll was not bundled"; exit 1 }
-          Write-Host "UCRT bundled into executable OK"
+          Write-Host "UCRT bundled OK"
 
       - name: Smoke test (imports inside a bundled console build)
         run: |
@@ -51,8 +54,27 @@ jobs:
           Write-Host $out
           if ($LASTEXITCODE -ne 0 -or -not ("$out" -match "SMOKE_OK")) { Write-Error "Smoke test failed: bundled imports are broken"; exit 1 }
 
+      - name: Package folder with Persian guide
+        run: |
+          $guide = @"
+          MHmachine - Clinical Lab Data Studio (نسخه ویندوز 7)
+          
+          1) این فایل zip را Extract کنید (راست‌کلیک > Extract All)
+          2) وارد پوشه MHmachine-Win7 شوید
+          3) روی MHmachine-Win7.exe دابل‌کلیک کنید
+          4) اگر هشدار امنیتی آمد، روی Run کلیک کنید
+          
+          پنجره برنامه در کمتر از چند ثانیه باز می‌شود.
+          نیازی به نصب هیچ چیز نیست؛ همه چیز داخل همین پوشه است.
+          
+          نکته: پوشه را جابه‌جا نکنید در حین اجرا؛ فایل‌های کنار برنامه (backups/outputs/data) را پاک نکنید.
+          "@
+          $guide | Out-File -FilePath "dist\MHmachine-Win7\راهنمای اجرا.txt" -Encoding utf8
+          Compress-Archive -Path "dist\MHmachine-Win7\*" -DestinationPath "MHmachine-Win7.zip" -Force
+          Get-Item "MHmachine-Win7.zip" | Select-Object Name, Length
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: MHmachine-Win7
-          path: dist/MHmachine-Win7.exe
+          path: MHmachine-Win7.zip
