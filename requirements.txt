@@ -5,7 +5,7 @@ pypdfium2
 python-docx
 fpdf2
 numpy<2
-onnxruntime
+onnxruntime<1.20
 opencv-python-headless
 pyclipper
 shapely
