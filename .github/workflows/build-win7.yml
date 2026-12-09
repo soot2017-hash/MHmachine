@@ -11,10 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python 3.8 (last version supporting Windows 7)
+      - name: Set up Python 3.8 32-bit (last version supporting Windows 7, runs on 32-bit and 64-bit)
         uses: actions/setup-python@v5
         with:
           python-version: "3.8"
+          architecture: x86
 
       - name: Install dependencies (Win7-compatible pins)
         run: |
