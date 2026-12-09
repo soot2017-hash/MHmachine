@@ -23,8 +23,24 @@ jobs:
           pip install --no-deps rapidocr-onnxruntime==1.3.25
           pip install pyinstaller==5.13.2
 
-      - name: Build executable (Win7 target)
-        run: pyinstaller --onefile --windowed --name MHmachine-Win7 --clean --collect-all rapidocr_onnxruntime indigo_lab_machine.py
+      - name: Bundle Universal CRT DLLs (for Windows 7 without KB2999226)
+        run: |
+          $ucrt = "C:\Program Files (x86)\Windows Kits\10\Redist\ucrt\DLLs\x64"
+          if (-not (Test-Path $ucrt)) { Write-Error "UCRT redistributable DLLs not found on runner"; exit 1 }
+          New-Item -ItemType Directory -Force -Path ucrt | Out-Null
+          Copy-Item "$ucrt\*" ucrt\
+          Get-ChildItem ucrt | Select-Object Name, Length
+
+      - name: Build executable (Win7 target, self-contained runtime)
+        shell: pwsh
+        run: |
+          $args = @("--onefile", "--windowed", "--name", "MHmachine-Win7", "--clean", "--collect-all", "rapidocr_onnxruntime")
+          Get-ChildItem "ucrt\*.dll" | ForEach-Object { $args += @("--add-binary", "$($_.FullName);.") }
+          $args += "indigo_lab_machine.py"
+          pyinstaller @args
+          $toc = Get-ChildItem -Recurse -Filter "*.toc" build | Select-String -Pattern "ucrtbase" -List
+          if (-not $toc) { Write-Error "ucrtbase.dll was not bundled"; exit 1 }
+          Write-Host "UCRT bundled into executable OK"
 
       - name: Smoke test (imports inside a bundled console build)
         run: |
