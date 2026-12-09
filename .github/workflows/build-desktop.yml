@@ -22,7 +22,15 @@ jobs:
           pip install pyinstaller
 
       - name: Build executable
-        run: pyinstaller --onefile --windowed --name MHmachine --clean indigo_lab_machine.py
+        run: pyinstaller --onefile --windowed --name MHmachine --clean --collect-all numpy indigo_lab_machine.py
+
+      - name: Smoke test (imports inside a bundled console build)
+        run: |
+          "import numpy, pandas, tkinter, pypdfium2, openpyxl, docx, fpdf; print('SMOKE_OK')" | Out-File -Encoding utf8 smoke_test.py
+          pyinstaller --onefile --console --name smoke_test --clean --collect-all numpy smoke_test.py
+          $out = & ".\dist\smoke_test.exe" 2>&1
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0 -or -not ("$out" -match "SMOKE_OK")) { Write-Error "Smoke test failed: bundled imports are broken"; exit 1 }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

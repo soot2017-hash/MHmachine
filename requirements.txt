@@ -5,3 +5,4 @@ pypdfium2
 rapidocr-onnxruntime
 python-docx
 fpdf2
+numpy<2
