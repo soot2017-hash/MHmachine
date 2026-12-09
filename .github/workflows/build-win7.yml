@@ -40,8 +40,8 @@ jobs:
         run: |
           $pyi = @("--onedir", "--windowed", "--name", "MHmachine-Win7", "--clean", "--collect-all", "rapidocr_onnxruntime")
           Get-ChildItem "ucrt\*.dll" | ForEach-Object { $pyi += @("--add-binary", "$($_.FullName);.") }
-          $pyi += "indigo_lab_machine.py"
-          pyinstaller @pyi
+          $pyi += "launcher_win7.py"
+          $pyi = @("--onedir", "--windowed", "--name", "MHmachine-Win7", "--clean", "--collect-all", "rapidocr_onnxruntime")
           $toc = Get-ChildItem -Recurse -Filter "*.toc" build | Select-String -Pattern "ucrtbase" -List
           if (-not $toc) { Write-Error "ucrtbase.dll was not bundled"; exit 1 }
           Write-Host "UCRT bundled OK"
@@ -66,6 +66,7 @@ jobs:
           
           پنجره برنامه در کمتر از چند ثانیه باز می‌شود.
           نیازی به نصب هیچ چیز نیست؛ همه چیز داخل همین پوشه است.
+          اگر برنامه باز نشد، فایل «گزارش خطا.txt» کنار برنامه ساخته می‌شود؛ آن را برای پشتیبانی بفرستید.
           
           نکته: پوشه را جابه‌جا نکنید در حین اجرا؛ فایل‌های کنار برنامه (backups/outputs/data) را پاک نکنید.
           "@
