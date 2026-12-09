@@ -22,6 +22,9 @@ jobs:
           pip install --no-deps rapidocr-onnxruntime
           pip install pyinstaller
 
+      - name: Install UPX compressor
+        run: choco install upx -y --no-progress
+
       - name: Build executable
         run: pyinstaller --onefile --windowed --name MHmachine --clean --collect-all rapidocr_onnxruntime indigo_lab_machine.py
 

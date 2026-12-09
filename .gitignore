@@ -6,3 +6,6 @@ dist/
 data/
 backups/
 outputs/
+*.zip
+v*_out/
+v*.zip
