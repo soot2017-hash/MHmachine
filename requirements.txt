@@ -2,7 +2,12 @@ pandas
 openpyxl
 pypdf
 pypdfium2
-rapidocr-onnxruntime
 python-docx
 fpdf2
 numpy<2
+onnxruntime
+opencv-python-headless
+pyclipper
+shapely
+six
+PyYAML

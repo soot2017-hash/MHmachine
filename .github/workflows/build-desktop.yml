@@ -19,15 +19,16 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install -r requirements.txt
+          pip install --no-deps rapidocr-onnxruntime
           pip install pyinstaller
 
       - name: Build executable
-        run: pyinstaller --onefile --windowed --name MHmachine --clean indigo_lab_machine.py
+        run: pyinstaller --onefile --windowed --name MHmachine --clean --collect-all rapidocr_onnxruntime indigo_lab_machine.py
 
       - name: Smoke test (imports inside a bundled console build)
         run: |
-          "import numpy, pandas, tkinter, pypdfium2, openpyxl, docx, fpdf; print('SMOKE_OK')" | Out-File -Encoding utf8 smoke_test.py
-          pyinstaller --onefile --console --name smoke_test --clean smoke_test.py
+          "import numpy, pandas, tkinter, pypdfium2, openpyxl, docx, fpdf, cv2, onnxruntime, rapidocr_onnxruntime; print('SMOKE_OK')" | Out-File -Encoding utf8 smoke_test.py
+          pyinstaller --onefile --console --name smoke_test --clean --collect-all rapidocr_onnxruntime smoke_test.py
           $out = & ".\dist\smoke_test.exe" 2>&1
           Write-Host $out
           if ($LASTEXITCODE -ne 0 -or -not ("$out" -match "SMOKE_OK")) { Write-Error "Smoke test failed: bundled imports are broken"; exit 1 }
