@@ -427,6 +427,173 @@ def extract_identity_from_text(page_text: str) -> tuple[Optional[str], Optional[
     return acc, person_name, notes
 
 
+# -----------------------------------------------------------------------------
+# Patient header details (Persian RTL lab reports)
+#
+# The lab PDF header block prints: شماره پذیرش، تاريخ پذيرش، نام، سن،
+# پزشک معالج، بيمه/ارسالی، کد ملی.  pypdf extracts RTL lines in visual order,
+# so every contiguous digit run inside those lines is reversed and must be
+# flipped back to logical order (verified against the printed reports:
+# e.g. visual "۵۳۳۰۰۱" -> logical "100335" which matches the Sebia chart stamp).
+# -----------------------------------------------------------------------------
+
+_PERSIAN_CHAR_MAP = str.maketrans({"ي": "ی", "ك": "ک", "ة": "ه", "أ": "ا", "إ": "ا"})
+
+# Persian/Arabic letters only — explicitly excludes Arabic-Indic digits (۰-۹ / ٠-٩)
+_FA_LETTER = r"[\u0621-\u063A\u0641-\u064A\u066E-\u06D3\u06FA-\u06FF]"
+
+_PATIENT_DETAIL_KEYS = (
+    "name_fa",
+    "sex",
+    "age",
+    "national_id",
+    "insurance",
+    "insurance_number",
+    "physician",
+    "admission_date",
+)
+
+PATIENT_DETAIL_COLUMNS: dict[str, str] = {
+    "name_fa": "Patient Name (Persian) | نام و نام خانوادگی",
+    "sex": "Sex | جنسیت",
+    "age": "Age | سن",
+    "national_id": "National ID | کد ملی",
+    "insurance": "Insurance / Referral | بیمه/ارسالی",
+    "insurance_number": "Insurance Number | شماره بیمه",
+    "physician": "Attending Physician | پزشک معالج",
+    "admission_date": "Admission Date | تاريخ پذيرش",
+}
+
+
+def _reverse_digit_runs(s: str) -> str:
+    """Reverse every contiguous digit run (visual -> logical order for RTL)."""
+    return re.sub(r"\d+", lambda m: m.group(0)[::-1], s)
+
+
+def extract_patient_details(page_text: str) -> dict[str, Optional[str]]:
+    """Extract Persian header details (name, sex, age, national id, insurance,
+    physician, admission date) from a lab report page.
+
+    Returns a dict keyed by ``_PATIENT_DETAIL_KEYS``; missing keys are None.
+    """
+    det: dict[str, Optional[str]] = {k: None for k in _PATIENT_DETAIL_KEYS}
+    if not page_text:
+        return det
+
+    t = normalize_digits(page_text)
+    t_fa = page_text.translate(_PERSIAN_CHAR_MAP)
+    lines_fa = [ln.strip() for ln in t_fa.splitlines() if ln.strip()]
+    lines_n = [ln.strip() for ln in t.splitlines() if ln.strip()]
+
+    def _is_header_label(ln: str) -> bool:
+        return bool(
+            re.search(r"پذیرش|پذيرش|صفحه|صفحة|سال|دکتر|پزشک|معالج", ln)
+            or re.search(r"آقای|آقاي|خانم|جناب", ln)
+        )
+
+    # 1) Persian full name + sex (first title line that is not the physician)
+    for ln in lines_fa:
+        if "دکتر" in ln or "دكتر" in ln:
+            continue
+        m_title = re.search(r"(خانم|جناب\s+آقای|جناب|آقای)\s+(.+)", ln)
+        if m_title:
+            det["name_fa"] = re.sub(r"\s+", " ", m_title.group(2)).strip(" :-|،")
+            det["sex"] = "زن" if m_title.group(1).startswith("خانم") else "مرد"
+            break
+
+    # 2) Age: digits immediately before "سال" (digit runs are visually reversed)
+    for ln in lines_n:
+        m_age = re.search(r"(\d{1,4})\s*سال", ln)
+        if m_age:
+            rev = m_age.group(1)[::-1]
+            try:
+                age = int(rev)
+            except ValueError:
+                continue
+            if age > 120 and len(rev) >= 3:
+                # stray page/field digit glued to the age (e.g. visual "664" -> 46)
+                age = int(rev[:-1])
+            if 0 < age <= 120:
+                det["age"] = str(age)
+            break
+
+    # 3) National ID (کد ملی): 10-digit run on the line carrying the label
+    for ln in lines_n:
+        if "ملی" in ln or "ملي" in ln:
+            for run in re.findall(r"\d{7,12}", ln):
+                if len(run) == 10:
+                    det["national_id"] = run[::-1]
+                    break
+            if det["national_id"]:
+                break
+
+    # 4) Insurance / referral (بيمه/ارسالی)
+    for i, ln in enumerate(lines_fa):
+        if "بیمه/ارسالی" not in ln and "بيمه/ارسالي" not in ln and "بیمه/ارسال" not in ln:
+            continue
+        v = ln.replace("بیمه/ارسالی", " ").replace("بيمه/ارسالي", " ")
+        v = re.sub(r"بیمه/ارسال", " ", v)
+        v = v.strip(" :|-\t")
+        letters = re.findall(_FA_LETTER, v)
+        if len(letters) < 2:
+            # value printed on its own line above the label
+            for j in range(max(0, i - 3), i):
+                prev = lines_fa[j]
+                if _is_header_label(prev) or "دکتر" in prev or "دكتر" in prev:
+                    continue
+                if len(re.findall(_FA_LETTER, prev)) >= 2:
+                    v = f"{prev} {v}".strip()
+                    break
+        if not v:
+            continue
+        v = normalize_digits(v)
+        # a lone Persian letter right after a dash was split from the next word
+        # (e.g. "337-ر ازی" -> "337رازی")
+        v = re.sub(rf"-\s*({_FA_LETTER})\s+({_FA_LETTER})", r"\1\2", v)
+        v = _reverse_digit_runs(v)
+        v = re.sub(rf"(\d)({_FA_LETTER})", r"\1 \2", v)
+        v = re.sub(r"\s+", " ", v).strip(" :|-\t")
+        if "تامین" in v or "تامين" in v:
+            ins = "تامین اجتماعی"
+            m_sab = re.search(r"سابقه\s*[:=]?\s*(\d+)", v)
+            det["insurance"] = ins + (f" - سابقه: {m_sab.group(1)}" if m_sab else "")
+            det["insurance_number"] = ""
+        else:
+            det["insurance"] = v
+            nums = re.findall(r"\d+(?:\.\d+)?", normalize_digits(v))
+            det["insurance_number"] = "-".join(nums) if nums else ""
+        break
+
+    # 5) Attending physician (پزشک معالج)
+    for ln in lines_fa:
+        if "دکتر" not in ln and "دكتر" not in ln:
+            continue
+        if re.search(r"بیمه|بيمه|سال|پذیرش|پذيرش", ln):
+            continue
+        m_doc = re.search(rf"(?:جناب\s+)?(?:آقای\s+|آقاي\s+|خانم\s+)?دکتر\s+({_FA_LETTER}\s*)+", ln)
+        if m_doc:
+            seg = re.search(rf"دکتر\s+((?:{_FA_LETTER}[\s]*)+)", ln)
+            det["physician"] = "دکتر " + re.sub(r"\s+", " ", seg.group(1)).strip()
+            break
+
+    # 6) Admission date (تاريخ پذيرش): visual dd/mm/yyyy -> logical yyyy/mm/dd
+    m_date = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})", t)
+    if m_date:
+        d, mo, y = (m_date.group(1)[::-1], m_date.group(2)[::-1], m_date.group(3)[::-1])
+        try:
+            if 1 <= int(mo) <= 12 and 1 <= int(d) <= 31 and 1300 <= int(y) <= 1500:
+                det["admission_date"] = f"{y}/{mo}/{d}"
+        except ValueError:
+            pass
+
+    # unify Arabic/Persian letter variants (ي->ی, ك->ک) in all text values
+    for k in ("name_fa", "insurance", "physician"):
+        if det.get(k):
+            det[k] = det[k].translate(_PERSIAN_CHAR_MAP).strip()
+
+    return det
+
+
 def match_patient_row_rule11(
     df: pd.DataFrame,
     acc_col: str,
@@ -840,6 +1007,7 @@ def build_aggregated_dataframe(
     backups_dir: Path,
     selected_columns: list[str],
     records: list[dict[str, Any]],
+    patient_details_by_acc: Optional[dict[str, dict[str, Any]]] = None,
 ) -> tuple[pd.DataFrame, list[dict[str, Any]], list[dict[str, Any]]]:
     backups_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -908,6 +1076,42 @@ def build_aggregated_dataframe(
     for r_idx, (_, texts) in interp_tracker.items():
         out_df.at[r_idx, FINAL_INTERPRETATION_COLUMN] = " || ".join(texts)
 
+    # --- Persian patient header details (name, sex, age, national id,
+    # insurance, physician, admission date) keyed by accession number ---
+    if "Patient Name" in out_df.columns:
+        out_df = out_df.rename(columns={"Patient Name": "Patient Name (English)"})
+    if patient_details_by_acc:
+        acc_row: dict[str, int] = {}
+        for rec in records:
+            a = str(rec.get("accession_number") or "").strip()
+            ri = rec.get("patient_row_index")
+            if a and ri is not None and ri in out_df.index:
+                acc_row.setdefault(a, int(ri))
+        detail_cols = list(PATIENT_DETAIL_COLUMNS.values())
+        for col in detail_cols:
+            if col not in out_df.columns:
+                out_df[col] = None
+        for acc, det in patient_details_by_acc.items():
+            ri = acc_row.get(str(acc).strip())
+            if ri is None:
+                continue
+            for key, col in PATIENT_DETAIL_COLUMNS.items():
+                v = det.get(key)
+                if v is None or str(v).strip() == "":
+                    continue
+                existing = out_df.at[ri, col]
+                if pd.isna(existing) or str(existing).strip() == "":
+                    out_df.at[ri, col] = v
+        # place the detail columns right after the patient-name column
+        name_col = next(
+            (c for c in ("Patient Name (English)", "Patient Name", "Sample ID") if c in out_df.columns),
+            None,
+        )
+        if name_col:
+            cols = [c for c in out_df.columns if c not in detail_cols]
+            pos = cols.index(name_col) + 1
+            out_df = out_df[cols[:pos] + detail_cols + cols[pos:]]
+
     return out_df, trace_rows, audit_rows
 
 
@@ -941,6 +1145,9 @@ def export_complete_file(
             if not s:
                 return None
             s_clean = s.replace("[Image Extraction]", "").strip()
+            # preserve leading-zero identifiers (e.g. national IDs) as text
+            if re.fullmatch(r"0\d{4,}", s_clean):
+                return s_clean
             m_num = re.fullmatch(r"(-?\d+(?:\.\d+)?)", s_clean)
             if not m_num:
                 m_embedded = re.fullmatch(r"[^0-9\-]*(-?\d+(?:\.\d+)?)", s_clean)
@@ -1268,12 +1475,15 @@ class CalmIndigoLabMachine:
             selected_set = set(selected_cols)
             active_groups = {grp for col, _, grp, _, _ in SELECTIVE_CATALOG if col in selected_set}
 
+            patient_details_by_acc: dict[str, dict[str, Any]] = {}
+
             for pdf_file in sorted(self.pdf_dir.glob("*.pdf")):
                 sha = hashlib.sha256(pdf_file.read_bytes()).hexdigest()
                 pages = read_pdf_with_builtin_ocr(pdf_file)
 
                 doc_acc: Optional[str] = None
                 doc_name: Optional[str] = None
+                doc_details: dict[str, Any] = {}
                 for _, p_txt, _, _ in pages:
                     if p_txt.strip():
                         a_cand, n_cand, _ = extract_identity_from_text(p_txt)
@@ -1281,6 +1491,11 @@ class CalmIndigoLabMachine:
                             doc_acc = a_cand
                         if n_cand and not doc_name:
                             doc_name = n_cand
+                        for d_key, d_val in extract_patient_details(p_txt).items():
+                            if d_val and not doc_details.get(d_key):
+                                doc_details[d_key] = d_val
+                if doc_acc:
+                    patient_details_by_acc[doc_acc] = doc_details
 
                 for pno, txt, method, has_chart in pages:
                     if not txt.strip():
@@ -1396,7 +1611,8 @@ class CalmIndigoLabMachine:
                 self.db.mark_done(str(pdf_file), pdf_file.name, sha, len(pages))
 
             out_df, trace_rows, audit_rows = build_aggregated_dataframe(
-                self.excel_path, self.backups_dir, selected_cols, self.db.all_records()
+                self.excel_path, self.backups_dir, selected_cols, self.db.all_records(),
+                patient_details_by_acc=patient_details_by_acc,
             )
             saved_path, msg = export_complete_file(
                 self.format_var.get(), out_df, trace_rows, audit_rows, self.outputs_dir
