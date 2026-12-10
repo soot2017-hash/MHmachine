@@ -924,11 +924,45 @@ def export_complete_file(
 
     if fmt_u.startswith("EXCEL"):
         p = outputs_dir / f"Lab_Results_{ts}.xlsx"
+
+        def _excel_numeric(v: Any) -> Any:
+            # Excel Patients_Result cells must contain plain numbers only.
+            # Informational tags such as "[Image Extraction]" are stripped and
+            # the remaining numeric text is written as a real float/int cell.
+            # Non-numeric text (e.g. interpretations) is kept unchanged.
+            if v is None:
+                return None
+            try:
+                if pd.isna(v):
+                    return None
+            except (TypeError, ValueError):
+                pass
+            s = str(v).strip()
+            if not s:
+                return None
+            s_clean = s.replace("[Image Extraction]", "").strip()
+            m_num = re.fullmatch(r"(-?\d+(?:\.\d+)?)", s_clean)
+            if not m_num:
+                m_embedded = re.fullmatch(r"[^0-9\-]*(-?\d+(?:\.\d+)?)", s_clean)
+                m_num = m_embedded if m_embedded else None
+            if m_num:
+                try:
+                    f_val = float(m_num.group(1))
+                    if "." not in m_num.group(1):
+                        return int(f_val)
+                    return f_val
+                except ValueError:
+                    return s
+            return s
+
+        excel_df = out_df.copy()
+        for _col in excel_df.columns:
+            excel_df[_col] = excel_df[_col].map(_excel_numeric)
         with pd.ExcelWriter(p, engine="openpyxl") as writer:
-            out_df.to_excel(writer, sheet_name="Patients_Result", index=False)
+            excel_df.to_excel(writer, sheet_name="Patients_Result", index=False)
             pd.DataFrame(trace_rows).to_excel(writer, sheet_name="Traceability", index=False)
             pd.DataFrame(audit_rows).to_excel(writer, sheet_name="Audit_Review", index=False)
-        return p, "Excel file exported successfully."
+        return p, "Excel file exported successfully (numeric cells only)."
 
     if fmt_u.startswith("CSV"):
         p = outputs_dir / f"Lab_Results_{ts}.csv"
