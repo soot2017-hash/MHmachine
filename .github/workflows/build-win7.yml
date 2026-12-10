@@ -81,8 +81,9 @@ jobs:
           pause
           "@
           $clean | Out-File -FilePath "dist\MHmachine-Win7\پاکسازی فایل های موقت.bat" -Encoding ascii
-          Compress-Archive -Path "dist\MHmachine-Win7\*" -DestinationPath "MHmachine-Win7.zip" -Force
-          Get-Item "MHmachine-Win7.zip" | Select-Object Name, Length
+          # Compress-Archive stores non-ASCII entry names in a legacy codepage (no UTF-8 flag);
+          # Python zipfile writes them as proper UTF-8 so Windows 7 Explorer shows correct names.
+          python -c "import os, zipfile; zf = zipfile.ZipFile('MHmachine-Win7.zip', 'w', zipfile.ZIP_DEFLATED, compresslevel=6); [zf.write(os.path.join(r, f), os.path.relpath(os.path.join(r, f), 'dist\\MHmachine-Win7')) for r, d, fs in os.walk('dist\\MHmachine-Win7') for f in fs]; zf.close(); print('zip bytes:', os.path.getsize('MHmachine-Win7.zip'))"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
