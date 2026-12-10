@@ -71,6 +71,16 @@ jobs:
           نکته: پوشه را جابه‌جا نکنید در حین اجرا؛ فایل‌های کنار برنامه (backups/outputs/data) را پاک نکنید.
           "@
           $guide | Out-File -FilePath "dist\MHmachine-Win7\راهنمای اجرا.txt" -Encoding utf8
+          $clean = @"
+          @echo off
+          chcp 65001 >nul
+          echo Paksazi file-haye movaghat-i ke daraye C ra por karde and...
+          del /q /f "%TEMP%\_MEI*" 2>nul
+          for /d %%i in ("%TEMP%\_MEI*") do rd /s /q "%%i" 2>nul
+          echo Tamam shod. Hala barname ra ejra konid.
+          pause
+          "@
+          $clean | Out-File -FilePath "dist\MHmachine-Win7\پاکسازی فایل های موقت.bat" -Encoding ascii
           Compress-Archive -Path "dist\MHmachine-Win7\*" -DestinationPath "MHmachine-Win7.zip" -Force
           Get-Item "MHmachine-Win7.zip" | Select-Object Name, Length
 
