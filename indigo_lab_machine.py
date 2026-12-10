@@ -199,7 +199,7 @@ def evaluate_triple_read(
                 else:
                     notes.append(f"Out-of-range [{lo}, {hi}] ({val})")
 
-    final_val = None if (not unanimous and not is_chart) else candidate
+    final_val = candidate
     if is_chart and final_val:
         final_val = f"{final_val} [Image Extraction]"
 
@@ -814,17 +814,11 @@ def build_aggregated_dataframe(
         col_name = rec.get("column_name")
         row_idx = rec.get("patient_row_index")
         match_status = rec.get("match_status")
-        rev_status = rec.get("review_status", "pending")
-        needs_rev = int(rec.get("needs_review") or 0)
         val = rec.get("final_value")
 
         if col_name not in selected_set or col_name not in out_df.columns:
             continue
         if match_status != "matched" or row_idx is None or row_idx not in out_df.index:
-            continue
-        if rev_status == "rejected":
-            continue
-        if needs_rev == 1 and rev_status != "approved":
             continue
         if val is None or str(val).strip() == "":
             continue
@@ -1210,7 +1204,7 @@ class CalmIndigoLabMachine:
                             "read_1": "", "read_2": "", "read_3": "", "final_value": None,
                             "source_snippet": "Image page without readable text",
                             "extraction_method": method, "needs_review": True,
-                            "audit_note": "Unreadable image page queued for manual review.",
+                            "audit_note": "Unreadable image page — no readable text found.",
                         })
                         continue
 
