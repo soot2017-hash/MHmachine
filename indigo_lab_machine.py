@@ -410,10 +410,16 @@ def extract_identity_from_text(page_text: str) -> tuple[Optional[str], Optional[
         notes.append(f"Conflicting accession identifiers on page: {codes}")
 
     person_name: Optional[str] = None
+    # Captured values that are actually bare field labels (OCR splits label and value
+    # onto separate lines) must be rejected so the document-level fallback can find a
+    # valid name on another page.
+    label_words = {"نام", "سن", "جنسیت", "جنسيت", "پزشک", "پزشك", "معالج", "تاریخ", "تاريخ", "نام خانوادگی", "و"}
     m_fa = re.search(r"نام\s*(?:و\s*نام\s*خانوادگی)?\s*[:\-]?\s*([^\n\r]+)", page_text)
     if m_fa:
-        person_name = m_fa.group(1).strip()
-    else:
+        cand = m_fa.group(1).strip().strip(":|- ")
+        if cand and cand not in label_words and len(cand) >= 3:
+            person_name = cand
+    if person_name is None:
         m_en = re.search(r"\bName(?:/Lot)?\s*[:\-]?\s*([A-Za-z][A-Za-z .\-]{2,50})", page_text, re.IGNORECASE)
         if m_en:
             person_name = m_en.group(1).strip()
@@ -479,10 +485,19 @@ def match_patient_row_rule11(
 
 def detect_page_groups(page_text: str) -> list[str]:
     t = normalize_digits(page_text).upper()
+    # OCR often merges words (e.g. "CapillarySerumProteinElectrophoresis");
+    # also match keywords against a space-stripped variant of the text.
+    t_flat = re.sub(r"\s+", "", t)
     groups: list[str] = []
-    has_urine = any(k in t for k in ["URINE", "UPEP", "SDS-PAGE", "24 H", "24H", "ادرار"])
+    # A serum chart page takes priority: comment lines like "Urine electrophoresis is
+    # recommended" on a serum report must not reclassify the page as UPEP.
+    serum_spep_hit = any(
+        k in t or k.replace(" ", "") in t_flat
+        for k in ["SERUM PROTEIN ELECTROPHORESIS", "CAPILLARY SERUM PROTEIN ELECTROPHORESIS"]
+    )
+    has_urine = (not serum_spep_hit) and any(k in t or k.replace(" ", "") in t_flat for k in ["URINE", "UPEP", "SDS-PAGE", "24 H", "24H", "ادرار"])
     has_spep = any(
-        k in t
+        k in t or k.replace(" ", "") in t_flat
         for k in [
             "SERUM PROTEIN ELECTROPHORESIS",
             "CAPILLARY SERUM PROTEIN ELECTROPHORESIS",
@@ -552,6 +567,25 @@ def _three_pass_pair_extract(raw_text: str, label_regex: str) -> tuple[Optional[
             p3_pct, p3_conc = m3.group(1), m3.group(2)
         else:
             p3_pct, p3_conc = p2_pct, p2_conc
+
+    # Fallback for OCR chart pages where the table is split over multiple lines
+    # (e.g. "Albumin\n58.4\n55.8 - 66.1\n4.0"): first number = %, last = concentration.
+    if p1_pct is None and p2_pct is None:
+        lines = raw_text.splitlines()
+        for i, ln in enumerate(lines):
+            m_lab = re.match(rf"^\s*{label_regex}\b", ln.strip(), flags=re.IGNORECASE)
+            if m_lab:
+                # Skip digits that belong to the label itself (e.g. the "1" in "Alpha 1").
+                nums: list[str] = re.findall(r"\d+(?:\.\d+)?", ln.strip()[m_lab.end():])
+                for ln2 in lines[i + 1 : i + 8]:
+                    nums.extend(re.findall(r"\d+(?:\.\d+)?", ln2))
+                    if len(nums) >= 4:
+                        break
+                if len(nums) >= 2:
+                    p1_pct = p2_pct = p3_pct = nums[0]
+                    p1_conc = p2_conc = p3_conc = nums[-1]
+                    snippet = " | ".join(s.strip() for s in lines[i : i + 8] if s.strip())
+                break
 
     return p1_pct, p2_pct, p3_pct, p1_conc, p2_conc, p3_conc, snippet
 
@@ -679,8 +713,8 @@ def parse_immuno_three_pass(text: str) -> list[tuple[str, str, Optional[str], Op
         ),
         (
             "IgG",
-            r"\bIgG\b(?!\s*subclass)[^\d\n]*([0-9]+(?:\.[0-9]+)?)",
-            r"\bIgG\b(?!\s*subclass)[^\d\n=:|]{0,25}[:=|]?\s*([0-9]+(?:\.[0-9]+)?)",
+            r"\bIgG\b(?!\s*subclass)(?!-?\s*\d)[^\d\n]*([0-9]+(?:\.[0-9]+)?)",
+            r"\bIgG\b(?!\s*subclass)(?!-?\s*\d)[^\d\n=:|]{0,25}[:=|]?\s*([0-9]+(?:\.[0-9]+)?)",
         ),
         (
             "IgA",
@@ -703,20 +737,40 @@ def parse_immuno_three_pass(text: str) -> list[tuple[str, str, Optional[str], Op
             r"\bIgE\b[^\d\n=:|]{0,25}[:=|]?\s*([0-9]+(?:\.[0-9]+)?)",
         ),
     ]
+    # Fallback for the "VALUE REF_MIN - REF_MAX LABEL" layout used by some lab systems
+    # (e.g. "103.3 8.3 - 27Free Lambda (serum) H mg/L") where the number precedes the label.
+    before_label = {
+        "Free Kappa": r"Free\s+[Kk]appa",
+        "Free Lambda": r"Free\s+[Ll]ambda",
+        "Total Kappa": r"Total\s+[Kk]appa",
+        "Total Lambda": r"Total\s+[Ll]ambda",
+        "IgG": r"IgG",
+        "IgA": r"IgA",
+        "IgM": r"IgM",
+        "IgD": r"IgD",
+        "IgE": r"IgE",
+    }
     for col, pat_p1, pat_p3 in targets:
         m1 = re.search(pat_p1, t, flags=re.IGNORECASE)
         m3 = re.search(pat_p3, t, flags=re.IGNORECASE)
-        if m1 or m3:
-            v1 = m1.group(1) if m1 else None
+        m_pre = None
+        if m1 is None and m3 is None and col in before_label:
+            m_pre = re.search(
+                rf"(\d+(?:\.\d+)?)\s+(?:\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?\s*)?{before_label[col]}(?!\s*-?\s*\d)",
+                t,
+                flags=re.IGNORECASE,
+            )
+        if m1 or m3 or m_pre:
+            v1 = m1.group(1) if m1 else (m_pre.group(1) if m_pre else None)
             line_m = re.search(rf"[^\n]*{re.escape(col.split()[0])}[^\n]*", t, flags=re.IGNORECASE)
             v2 = None
             if line_m:
                 nums = re.findall(r"\d+(?:\.\d+)?", line_m.group(0))
                 if nums:
                     v2 = nums[0]
-            v3 = m3.group(1) if m3 else None
+            v3 = m3.group(1) if m3 else (m_pre.group(1) if m_pre else None)
             unit = m1.group(2) if (m1 and m1.lastindex and m1.lastindex >= 2 and m1.group(2)) else "Reported Unit"
-            snip = (m1 or m3).group(0).strip()  # type: ignore
+            snip = (m1 or m_pre or m3).group(0).strip()  # type: ignore
             out.append((col, unit, v1, v2, v3, snip))
     return out
 
