@@ -400,7 +400,7 @@ def extract_identity_from_text(page_text: str) -> tuple[Optional[str], Optional[
     t = normalize_digits(page_text)
     notes: list[str] = []
 
-    m1 = re.search(r"(?:شماره\s*پذیرش|شماره\s*آزمایش|Accession\s*(?:No\.?|Number)?)\s*[:\-]?\s*(\d{3,15})", t, re.IGNORECASE)
+    m1 = re.search(r"(?:شماره\s*پذیرش|شماره\s*آزمایش|Accession\s*(?:No\.?|Number)?)\s*[.:\-|]?\s*(\d{3,15})", t, re.IGNORECASE)
     m2 = re.search(r"\bID\s*[:\-]\s*(?:\d+(?:\.\d+)?\-)?(\d{3,15})\b", t, re.IGNORECASE)
     m3 = re.search(r"\bSample\s*(?:No\.?|num\.?)\s*[:\-]?\s*(\d{3,15})\b", t, re.IGNORECASE)
 
