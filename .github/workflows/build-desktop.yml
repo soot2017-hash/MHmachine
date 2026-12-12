@@ -26,7 +26,7 @@ jobs:
         run: choco install upx -y --no-progress
 
       - name: Build executable
-        run: pyinstaller --onefile --windowed --name MHmachine --clean --collect-all rapidocr_onnxruntime indigo_lab_machine.py
+        run: pyinstaller --onefile --windowed --name MHmachine --clean --collect-all rapidocr_onnxruntime --hidden-import xlrd indigo_lab_machine.py
 
       - name: Smoke test (imports inside a bundled console build)
         run: |
