@@ -38,7 +38,7 @@ jobs:
       - name: Build executable (Win7 target, fast-start onedir, self-contained runtime)
         shell: pwsh
         run: |
-          $pyi = @("--onedir", "--windowed", "--name", "MHmachine-Win7", "--clean", "--collect-all", "rapidocr_onnxruntime")
+          $pyi = @("--onedir", "--windowed", "--name", "MHmachine-Win7", "--clean", "--collect-all", "rapidocr_onnxruntime", "--hidden-import", "xlrd")
           Get-ChildItem "ucrt\*.dll" | ForEach-Object { $pyi += @("--add-binary", "$($_.FullName);.") }
           $pyi += "launcher_win7.py"
           pyinstaller @pyi

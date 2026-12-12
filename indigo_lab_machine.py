@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import traceback
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
@@ -1621,8 +1622,26 @@ class CalmIndigoLabMachine:
             self.root.after(0, lambda: self.status_var.set("Completed"))
             self.root.after(0, lambda: messagebox.showinfo("Completed", f"{msg}\n\nSaved to:\n{saved_path}"))
         except Exception as exc:
-            self.root.after(0, lambda: self.status_var.set("Error"))
-            self.root.after(0, lambda: messagebox.showerror("Execution Error", str(exc)))
+            err_text = f"{type(exc).__name__}: {exc}"
+            tb = traceback.format_exc()
+            log_line = (
+                f"[{datetime.now().isoformat(timespec='seconds')}] "
+                f"master={getattr(self, 'excel_path', '?')} pdf_dir={getattr(self, 'pdf_dir', '?')}\n"
+                f"{tb}\n{'-' * 70}\n"
+            )
+            log_written = ""
+            for log_path in (Path.cwd() / "MHmachine-Error-Log.txt", Path.home() / "MHmachine-Error-Log.txt"):
+                try:
+                    with open(log_path, "a", encoding="utf-8") as fh:
+                        fh.write(log_line)
+                    log_written = str(log_path)
+                    break
+                except Exception:
+                    continue
+            short = err_text if len(err_text) <= 140 else err_text[:137] + "..."
+            detail = err_text + (f"\n\nFull traceback saved to:\n{log_written}" if log_written else "")
+            self.root.after(0, lambda s=short: self.status_var.set(f"Error - {s}"))
+            self.root.after(0, lambda s=detail: messagebox.showerror("Execution Error", s))
 
 
 if __name__ == "__main__":

@@ -11,3 +11,4 @@ pyclipper==1.3.0.post5
 shapely==2.0.6
 six==1.17.0
 PyYAML==6.0.2
+xlrd==2.0.1
