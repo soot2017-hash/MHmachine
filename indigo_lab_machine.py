@@ -96,7 +96,12 @@ SELECTIVE_CATALOG: list[tuple[str, str, str, str, Optional[tuple[float, float]]]
     ("24-hour Urine Protein", "24-hour Urine Protein", "UPEP", "Reported Unit", (0.0, 20000.0)),
 
     # --- Immunology ---
-    ("IgG", "Immunoglobulin IgG", "IMMUNOLOGY", "Reported Unit", (50.0, 6000.0)),
+    ("IgG", "Immunoglobulin IgG (total)", "IMMUNOLOGY", "Reported Unit", (50.0, 6000.0)),
+    # IgG subclasses: IgG-1 + IgG-2 + IgG-3 + IgG-4 = IgG total; each is its own data point
+    ("IgG-1", "IgG Subclass 1", "IMMUNOLOGY", "Reported Unit", (200.0, 1500.0)),
+    ("IgG-2", "IgG Subclass 2", "IMMUNOLOGY", "Reported Unit", (100.0, 1000.0)),
+    ("IgG-3", "IgG Subclass 3", "IMMUNOLOGY", "Reported Unit", (5.0, 200.0)),
+    ("IgG-4", "IgG Subclass 4", "IMMUNOLOGY", "Reported Unit", (1.0, 200.0)),
     ("IgA", "Immunoglobulin IgA", "IMMUNOLOGY", "Reported Unit", (5.0, 3000.0)),
     ("IgM", "Immunoglobulin IgM", "IMMUNOLOGY", "Reported Unit", (5.0, 3000.0)),
     ("IgD", "Immunoglobulin IgD", "IMMUNOLOGY", "Reported Unit", (0.0, 500.0)),
@@ -850,7 +855,16 @@ def parse_upep_three_pass(text: str) -> list[tuple[str, str, Optional[str], Opti
     return out
 
 
-def parse_immuno_three_pass(text: str) -> list[tuple[str, str, Optional[str], Optional[str], Optional[str], str]]:
+# Column names like "IgG-4", "IgG4", "IgG - 4", "IgA-1" defined by the user in
+# their master Excel: a dash-defined subclass is its own independent data point
+# and must be read into exactly the column the user created.
+_SUBCLASS_RE = re.compile(r"\bIg([GAM])\s*[-_ ]?\s*([1-9])\b", re.IGNORECASE)
+
+
+def parse_immuno_three_pass(
+    text: str,
+    extra_columns: Optional[list[str]] = None,
+) -> list[tuple[str, str, Optional[str], Optional[str], Optional[str], str]]:
     t = normalize_digits(text)
     out = []
     targets = [
@@ -891,6 +905,28 @@ def parse_immuno_three_pass(text: str) -> list[tuple[str, str, Optional[str], Op
             r"(?<!\()\bIgA\b(?!/)[^\d\n]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
             r"(?<!\()\bIgA\b(?!/)[^\d\n=:|]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
         ),
+        # IgG subclasses — each subclass (IgG-1..4) is an independent data point;
+        # their sum equals the IgG total reported separately
+        (
+            "IgG-1",
+            r"\bIgG\s*-\s*1\b(?!\s*/)[^\d\n]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
+            r"\bIgG\s*-\s*1\b(?!\s*/)[^\d\n=:|]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
+        ),
+        (
+            "IgG-2",
+            r"\bIgG\s*-\s*2\b(?!\s*/)[^\d\n]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
+            r"\bIgG\s*-\s*2\b(?!\s*/)[^\d\n=:|]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
+        ),
+        (
+            "IgG-3",
+            r"\bIgG\s*-\s*3\b(?!\s*/)[^\d\n]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
+            r"\bIgG\s*-\s*3\b(?!\s*/)[^\d\n=:|]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
+        ),
+        (
+            "IgG-4",
+            r"\bIgG\s*-\s*4\b(?!\s*/)[^\d\n]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
+            r"\bIgG\s*-\s*4\b(?!\s*/)[^\d\n=:|]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
+        ),
         (
             "IgM",
             r"(?<!\()\bIgM\b(?!/)[^\d\n]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
@@ -914,12 +950,34 @@ def parse_immuno_three_pass(text: str) -> list[tuple[str, str, Optional[str], Op
         "Free Lambda": r"Free\s+[Ll]ambda",
         "Total Kappa": r"Total\s+[Kk]appa",
         "Total Lambda": r"Total\s+[Ll]ambda",
-        "IgG": r"IgG",
+        "IgG": r"IgG(?!.\s*[1-4])",
+        "IgG-1": r"IgG\s*-\s*1\b",
+        "IgG-2": r"IgG\s*-\s*2\b",
+        "IgG-3": r"IgG\s*-\s*3\b",
+        "IgG-4": r"IgG\s*-\s*4\b",
         "IgA": r"IgA",
         "IgM": r"IgM",
         "IgD": r"IgD",
         "IgE": r"IgE",
     }
+    # user-defined subclass columns from the master Excel (e.g. "IgG4", "IgG - 4",
+    # "IgA-2") get their own dynamic targets mapped to the user's exact column name
+    known_targets = {col for col, _, _ in targets}
+    for ucol in extra_columns or []:
+        if not isinstance(ucol, str) or not ucol.strip() or ucol in known_targets:
+            continue
+        m_sub = _SUBCLASS_RE.search(normalize_digits(ucol))
+        if not m_sub:
+            continue
+        cls, n = m_sub.group(1).upper(), m_sub.group(2)
+        label = rf"Ig{cls}\s*[-_ ]?\s*{n}\b(?!\s*/)"
+        targets.append((
+            ucol,
+            rf"{label}[^\d\n]{{0,25}}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
+            rf"{label}[^\d\n=:|]{{0,25}}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
+        ))
+        before_label[ucol] = label
+
     for col, pat_p1, pat_p3 in targets:
         m1 = re.search(pat_p1, t, flags=re.IGNORECASE)
         m3 = re.search(pat_p3, t, flags=re.IGNORECASE)
@@ -1477,6 +1535,15 @@ class CalmIndigoLabMachine:
             name_cols = detect_name_columns(df)
             test_type_col = detect_test_type_column(df)
 
+            # dash-defined subclass columns (IgG-1..4, IgG4, IgA-2, ...) that the
+            # user created in their master Excel are independent data points and
+            # are read into exactly the user's own column names
+            subclass_cols = [
+                c for c in df.columns
+                if isinstance(c, str) and _SUBCLASS_RE.search(normalize_digits(c))
+            ]
+            selected_cols = list(selected_cols) + [c for c in subclass_cols if c not in selected_cols]
+
             bounds_map = {col: bnds for col, _, _, _, bnds in SELECTIVE_CATALOG}
             selected_set = set(selected_cols)
             active_groups = {grp for col, _, grp, _, _ in SELECTIVE_CATALOG if col in selected_set}
@@ -1584,7 +1651,7 @@ class CalmIndigoLabMachine:
                             })
 
                     if "IMMUNOLOGY" in active_groups and "IMMUNOLOGY" in found_grps:
-                        for col_name, unit, r1, r2, r3, snip in parse_immuno_three_pass(txt):
+                        for col_name, unit, r1, r2, r3, snip in parse_immuno_three_pass(txt, extra_columns=subclass_cols):
                             if col_name not in selected_set:
                                 continue
                             aud = evaluate_triple_read(r1, r2, r3, col_name, bounds_map.get(col_name), is_chart=False)
