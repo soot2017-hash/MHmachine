@@ -653,7 +653,105 @@ def match_patient_row_rule11(
         if len(type_matched) == 1:
             return "matched", type_matched[0], ""
 
-    return "ambiguous", None, f"Multiple rows share accession '{acc}' without unique test-type resolution."
+    # Multi-row user masters (one row per requisition/test code, e.g. the real
+    # 1405.xlsx master with P.EP / F-kappa-S / F-Lamada-S / I.Elec.Se. rows) must
+    # never block writing.  The base row is the patient's first row; every value
+    # is then placed into its own test row by resolve_row_for_column().
+    if len(candidates) == 1 and name_warnings:
+        return "matched", candidates[0], "Partial name warning: " + " | ".join(name_warnings)
+
+    return (
+        "matched",
+        candidates[0],
+        (
+            f"Multiple rows share accession '{acc}'; base row = first row "
+            f"(row {candidates[0] + 2}); each value is placed in its own test "
+            f"row when the master test-code column allows it."
+        ),
+    )
+
+
+# Master files store one row per requisition with a short test code in the
+# test-type column (real-world 1405.xlsx codes: P.EP, P.EP-N.c, Pr.Total,
+# F-kappa-S, F-Lamada-S, I.Elec.Se.).  Each code maps to a tag used to route
+# every extracted value into the row of its own test.
+_MASTER_TEST_CODE_MAP = [
+    (("KAPPA",), "kappa"),
+    (("LAMADA", "LAMBDA"), "lambda"),
+    (("I.ELEC", "IELEC", "IMMUNOFIX", "IMMUNOTYP", "IFE"), "ife"),
+    (("UPEP", "SDS", "URINE", "P.EP-U"), "upep"),
+    (("PR.TOTAL", "PRO.TOTAL", "TOTAL PROTEIN"), "tp"),
+    (("P.EP", "PEP", "ELECTRO"), "spep"),
+]
+
+
+def _row_code_tag(cell: Any) -> Optional[str]:
+    if cell is None or (isinstance(cell, float) and pd.isna(cell)):
+        return None
+    t = normalize_digits(str(cell)).upper()
+    t_flat = re.sub(r"[\s_\-./]+", "", t)
+    if not t_flat:
+        return None
+    for keys, tag in _MASTER_TEST_CODE_MAP:
+        for k in keys:
+            if k.replace(" ", "").replace(".", "") in t_flat:
+                return tag
+    return None
+
+
+def _column_preferred_tags(col_name: str) -> list[str]:
+    """Ordered list of acceptable master-row tags for one output column."""
+    c = normalize_digits(str(col_name)).upper()
+    c_flat = re.sub(r"[\s_\-()/]+", "", c)
+    if "KAPPA" in c_flat:
+        return ["kappa", "ife"]
+    if "LAMBDA" in c_flat or "LAMADA" in c_flat:
+        return ["lambda", "ife"]
+    if "URINE" in c_flat or "24HOUR" in c_flat or c_flat.startswith("UPEP"):
+        return ["upep"]
+    if "SPEP" in c_flat or c_flat.startswith("SERUM") or "MSPIKE" in c_flat:
+        return ["spep", "tp"]
+    # IgG/IgA/IgM/IgD/IgE, IgG-1..4 subclasses, Kappa/Lambda ratio and the
+    # combined Interpretation column all live on the immunofixation report.
+    return ["ife"]
+
+
+def resolve_row_for_column(
+    df: pd.DataFrame,
+    acc_col: str,
+    acc: Optional[str],
+    fallback_idx: Optional[int],
+    col_name: str,
+    page_groups: list[str],
+    test_type_col: Optional[str],
+) -> tuple[Optional[int], str]:
+    """Pick the master row a value belongs to when several rows share one accession.
+
+    Each row of such masters carries its own test code (P.EP / F-kappa-S /
+    I.Elec.Se. ...).  The row whose code matches the column's own test wins; if
+    no row matches, the value is still written into the patient's first row so
+    no data is ever lost (no manual review).
+    """
+    if acc_col not in df.columns or not acc:
+        return fallback_idx, ""
+    s_acc = df[acc_col].apply(lambda x: normalize_digits(str(x)).strip() if pd.notna(x) else "")
+    candidates = df.index[s_acc == str(acc).strip()].tolist()
+    if len(candidates) <= 1:
+        return fallback_idx, ""
+    code_col = test_type_col if (test_type_col and test_type_col in df.columns) else None
+    if code_col:
+        row_tags = {int(idx): _row_code_tag(df.loc[idx, code_col]) for idx in candidates}
+        for tag in _column_preferred_tags(col_name):
+            for idx in candidates:
+                if row_tags.get(int(idx)) == tag:
+                    return int(idx), f"Resolved to the master row of the test matching '{col_name}'."
+    if fallback_idx is None or int(fallback_idx) not in candidates:
+        fallback_idx = int(candidates[0])
+    note = (
+        f"Multiple master rows share accession '{acc}'; value written into the "
+        f"patient's first row (row {int(fallback_idx) + 2}) so no data is lost."
+    )
+    return int(fallback_idx), note
 
 
 def detect_page_groups(page_text: str) -> list[str]:
@@ -1592,6 +1690,13 @@ class CalmIndigoLabMachine:
                     m_status, row_idx, m_reason = match_patient_row_rule11(
                         df, acc_col, name_cols, test_type_col, acc, ext_name, found_grps
                     )
+                    base_notes = [m_reason] if m_reason else []
+
+                    def _use_row_for(col: str) -> tuple[Optional[int], list[str]]:
+                        u_row, u_note = resolve_row_for_column(
+                            df, acc_col, acc, row_idx, col, found_grps, test_type_col
+                        )
+                        return u_row, (base_notes + [u_note] if u_note else base_notes)
 
                     if m_status != "matched" or id_notes:
                         self.db.add_record({
@@ -1611,74 +1716,79 @@ class CalmIndigoLabMachine:
                         for col_name, unit, r1, r2, r3, snip in parse_spep_three_pass(txt):
                             if col_name not in selected_set:
                                 continue
+                            use_row, use_notes = _use_row_for(col_name)
                             if col_name == "SPEP M-Spike / Additional Findings":
                                 self.db.add_record({
                                     "file_name": pdf_file.name, "page_number": pno, "test_group": "SPEP",
                                     "accession_number": acc, "extracted_name": ext_name,
-                                    "patient_row_index": row_idx, "match_status": m_status,
+                                    "patient_row_index": use_row, "match_status": m_status,
                                     "column_name": col_name, "unit": unit,
                                     "read_1": r1, "read_2": r2, "read_3": r3, "final_value": r1,
                                     "source_snippet": snip, "extraction_method": method,
-                                    "needs_review": False, "audit_note": "",
+                                    "needs_review": False, "audit_note": "; ".join(n for n in use_notes if n),
                                 })
                             else:
                                 aud = evaluate_triple_read(r1, r2, r3, col_name, bounds_map.get(col_name), is_chart=has_chart)
                                 self.db.add_record({
                                     "file_name": pdf_file.name, "page_number": pno, "test_group": "SPEP",
                                     "accession_number": acc, "extracted_name": ext_name,
-                                    "patient_row_index": row_idx, "match_status": m_status,
+                                    "patient_row_index": use_row, "match_status": m_status,
                                     "column_name": col_name, "unit": unit,
                                     "read_1": aud["r1"], "read_2": aud["r2"], "read_3": aud["r3"],
                                     "final_value": aud["final_value"], "source_snippet": snip,
                                     "extraction_method": method, "needs_review": aud["needs_review"],
-                                    "audit_note": aud["audit_note"],
+                                    "audit_note": "; ".join(n for n in [aud["audit_note"]] + use_notes if n),
                                 })
 
                     if "UPEP" in active_groups and "UPEP" in found_grps:
                         for col_name, unit, r1, r2, r3, snip in parse_upep_three_pass(txt):
                             if col_name not in selected_set:
                                 continue
+                            use_row, use_notes = _use_row_for(col_name)
                             aud = evaluate_triple_read(r1, r2, r3, col_name, bounds_map.get(col_name), is_chart=False)
                             self.db.add_record({
                                 "file_name": pdf_file.name, "page_number": pno, "test_group": "UPEP",
                                 "accession_number": acc, "extracted_name": ext_name,
-                                "patient_row_index": row_idx, "match_status": m_status,
+                                "patient_row_index": use_row, "match_status": m_status,
                                 "column_name": col_name, "unit": unit,
                                 "read_1": aud["r1"], "read_2": aud["r2"], "read_3": aud["r3"],
                                 "final_value": aud["final_value"], "source_snippet": snip,
                                 "extraction_method": method, "needs_review": aud["needs_review"],
-                                "audit_note": aud["audit_note"],
+                                "audit_note": "; ".join(n for n in [aud["audit_note"]] + use_notes if n),
                             })
 
                     if "IMMUNOLOGY" in active_groups and "IMMUNOLOGY" in found_grps:
                         for col_name, unit, r1, r2, r3, snip in parse_immuno_three_pass(txt, extra_columns=subclass_cols):
                             if col_name not in selected_set:
                                 continue
+                            use_row, use_notes = _use_row_for(col_name)
                             aud = evaluate_triple_read(r1, r2, r3, col_name, bounds_map.get(col_name), is_chart=False)
                             self.db.add_record({
                                 "file_name": pdf_file.name, "page_number": pno, "test_group": "IMMUNOLOGY",
                                 "accession_number": acc, "extracted_name": ext_name,
-                                "patient_row_index": row_idx, "match_status": m_status,
+                                "patient_row_index": use_row, "match_status": m_status,
                                 "column_name": col_name, "unit": unit,
                                 "read_1": aud["r1"], "read_2": aud["r2"], "read_3": aud["r3"],
                                 "final_value": aud["final_value"], "source_snippet": snip,
                                 "extraction_method": method, "needs_review": aud["needs_review"],
-                                "audit_note": aud["audit_note"],
+                                "audit_note": "; ".join(n for n in [aud["audit_note"]] + use_notes if n),
                             })
 
                     if "INTERPRETATION" in active_groups and "INTERPRETATION" in found_grps:
                         interp = parse_interpretation_three_pass(txt)
                         if interp:
                             ver_txt, amb_flag, amb_note, prio = interp
+                            use_row, use_notes = _use_row_for(FINAL_INTERPRETATION_COLUMN)
                             self.db.add_record({
                                 "file_name": pdf_file.name, "page_number": pno, "test_group": "INTERPRETATION",
                                 "accession_number": acc, "extracted_name": ext_name,
-                                "patient_row_index": row_idx, "match_status": m_status,
+                                "patient_row_index": use_row, "match_status": m_status,
                                 "column_name": FINAL_INTERPRETATION_COLUMN, "unit": "Text",
                                 "read_1": ver_txt, "read_2": ver_txt, "read_3": ver_txt,
                                 "final_value": ver_txt, "source_snippet": ver_txt,
                                 "extraction_method": method, "needs_review": amb_flag,
-                                "audit_note": amb_note, "interp_priority": prio,
+                                "audit_note": "; ".join(n for n in [amb_note] + use_notes if n),
+                                "interp_priority": prio,
                             })
 
                 self.db.mark_done(str(pdf_file), pdf_file.name, sha, len(pages))
