@@ -881,8 +881,10 @@ def parse_immuno_three_pass(text: str) -> list[tuple[str, str, Optional[str], Op
         ),
         (
             "IgG",
-            r"(?<!\()\bIgG\b(?!/)(?!\s*subclass)(?!-?\s*\d)[^\d\n]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
-            r"(?<!\()\bIgG\b(?!/)(?!\s*subclass)(?!-?\s*\d)[^\d\n=:|]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
+            # reject "IgG-4" / "IgG4" (subclass assay) via dash/paren guards only —
+            # a broad digit lookahead would also kill valid label-first values like "IgG 799"
+            r"(?<!\()\bIgG\b(?!/)(?!\s*subclass)(?!-)[^\d\n]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
+            r"(?<!\()\bIgG\b(?!/)(?!\s*subclass)(?!-)[^\d\n=:|]{0,25}[:=|]?[ \t]*([0-9]+(?:\.[0-9]+)?)",
         ),
         (
             "IgA",
@@ -1018,8 +1020,11 @@ def build_aggregated_dataframe(
     out_df = master_df.copy()
 
     selected_set = set(selected_columns)
+    # create any missing selected column — including the Interpretation column,
+    # which user master files usually do not contain (real-world error log:
+    # KeyError "['Electrophoresis / Immunofixation Interpretation'] not in index")
     for col in selected_columns:
-        if col != FINAL_INTERPRETATION_COLUMN and col not in out_df.columns:
+        if col not in out_df.columns:
             out_df[col] = None
 
     if FINAL_INTERPRETATION_COLUMN in selected_set:
