@@ -1101,6 +1101,62 @@ def parse_immuno_three_pass(
     return out
 
 
+def _flexible_label_pattern(col_name: str) -> Optional[str]:
+    """Build a separator-tolerant regex for a user-defined column label.
+
+    'Pr.Total', 'Total Protein' or 'F-kappa-S' all become patterns that match
+    any spacing/punctuation variant of the same label in the report text.
+    Returns None for labels without at least two latin/numeric tokens (e.g.
+    Persian-only identity column names), which are handled elsewhere.
+    """
+    tokens = re.findall(r"[A-Za-z0-9]+", str(col_name))
+    if not (2 <= len(tokens) <= 6):
+        return None
+    return r"[\s._\-]*".join(re.escape(tok) for tok in tokens)
+
+
+def parse_custom_columns_three_pass(
+    text: str,
+    extra_columns: Optional[list[str]] = None,
+) -> list[tuple[str, str, Optional[str], Optional[str], Optional[str], str]]:
+    """Generic reader for user-defined parameters — reads ALL parameters with
+    their answers, not only the built-in catalogue.
+
+    For every column the user defines (a master-Excel column or one added in
+    the Manage Columns dialog), the exact label is located in the report text
+    and the answer (number) that follows it is read; if the page uses the
+    value-first layout ("12.3 8 - 27Label"), the number preceding the label
+    is read instead.
+    """
+    t = normalize_digits(text)
+    out: list[tuple[str, str, Optional[str], Optional[str], Optional[str], str]] = []
+    for ucol in extra_columns or []:
+        if not isinstance(ucol, str) or not ucol.strip():
+            continue
+        label = _flexible_label_pattern(ucol)
+        if not label:
+            continue
+        m_after = re.search(
+            rf"\b{label}\b[^\d\n]{{0,40}}?([0-9]+(?:\.[0-9]+)?)",
+            t, flags=re.IGNORECASE,
+        )
+        m_pre = None
+        if m_after is None:
+            # no leading \b: the real RTL layout glues the label to the upper
+            # reference bound ("...8.3 - 27Free Lambda"), same as the immunology
+            # before-label reader
+            m_pre = re.search(
+                rf"(\d+(?:\.\d+)?)[ \t]+(?:\d+(?:\.\d+)?[ \t]*-[ \t]*\d+(?:\.\d+)?[ \t]*)?{label}\b",
+                t, flags=re.IGNORECASE,
+            )
+        if m_after is None and m_pre is None:
+            continue
+        v = m_after.group(1) if m_after else m_pre.group(1)  # type: ignore
+        snip = (m_after or m_pre).group(0).strip()  # type: ignore
+        out.append((ucol, "Reported Unit", v, v, v, snip))
+    return out
+
+
 def parse_interpretation_three_pass(page_text: str) -> Optional[tuple[str, bool, str, int]]:
     lines = [ln.strip() for ln in page_text.splitlines() if ln.strip()]
     upper_all = page_text.upper()
@@ -1167,6 +1223,7 @@ def build_aggregated_dataframe(
     selected_columns: list[str],
     records: list[dict[str, Any]],
     patient_details_by_acc: Optional[dict[str, dict[str, Any]]] = None,
+    exclude_columns: Optional[list[str]] = None,
 ) -> tuple[pd.DataFrame, list[dict[str, Any]], list[dict[str, Any]]]:
     backups_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1273,6 +1330,13 @@ def build_aggregated_dataframe(
             cols = [c for c in out_df.columns if c not in detail_cols]
             pos = cols.index(name_col) + 1
             out_df = out_df[cols[:pos] + detail_cols + cols[pos:]]
+
+    # columns the user removed in the Manage Columns dialog are dropped from
+    # the output file entirely (they stay untouched in the master backup)
+    if exclude_columns:
+        drop = [c for c in exclude_columns if c in out_df.columns]
+        if drop:
+            out_df = out_df.drop(columns=drop)
 
     return out_df, trace_rows, audit_rows
 
@@ -1403,20 +1467,32 @@ class CalmIndigoLabMachine:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Clinical Lab Data Studio")
-        self.root.geometry("640x430")
+        self.root.geometry("640x540")
         self.root.resizable(False, False)
         self.root.configure(bg=self.BG_DEEP_INDIGO)
 
-        base_dir = Path(__file__).resolve().parent
+        # When packaged with PyInstaller --onefile, __file__ points into the
+        # temporary _MEIxxxx extraction folder that Windows deletes when the app
+        # closes (real user screenshot: output written to
+        # C:\Users\...\AppData\Local\Temp\MEI000015782\outputs\...).  Use the
+        # executable's own folder so outputs/backups/state survive.
+        if getattr(sys, "frozen", False):
+            base_dir = Path(sys.executable).resolve().parent
+        else:
+            base_dir = Path(__file__).resolve().parent
         self.backups_dir = base_dir / "backups"
         self.outputs_dir = base_dir / "outputs"
         self.db = InternalCheckpointDB(base_dir / "data" / "indigo_state.db")
 
         self.excel_path: Optional[Path] = None
         self.pdf_dir: Optional[Path] = None
+        self.output_dir: Optional[Path] = None
+        self.custom_cols: list[str] = []
+        self.removed_cols: set[str] = set()
 
         self.excel_var = tk.StringVar(value="No patient file selected")
         self.pdf_var = tk.StringVar(value="No PDF folder selected")
+        self.output_var = tk.StringVar(value="Output folder: patient file's folder (default)")
         self.format_var = tk.StringVar(value="Excel (.xlsx)")
         self.status_var = tk.StringVar(value="Ready")
 
@@ -1441,7 +1517,156 @@ class CalmIndigoLabMachine:
         )
 
     def _selected_columns(self) -> list[str]:
-        return [col_name for col_name, _, _, _, _ in SELECTIVE_CATALOG if self.col_vars[col_name].get()]
+        cols = [c for c, _, _, _, _ in SELECTIVE_CATALOG if self.col_vars[c].get()]
+        cols += [c for c in self.custom_cols if self.col_vars[c].get()]
+        return [c for c in cols if c not in self.removed_cols]
+
+    # ------------------------------------------------------------------
+    # Manage Columns dialog: define new columns, delete custom columns,
+    # and remove any column from the output file.
+    # ------------------------------------------------------------------
+    def open_manage_columns(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.title("Manage Columns")
+        win.geometry("540x560")
+        win.configure(bg=self.BG_DEEP_INDIGO)
+
+        tk.Label(
+            win, text="Manage Output Columns", bg=self.BG_DEEP_INDIGO, fg=self.FG_LIGHT,
+            font=("Segoe UI", 12, "bold"),
+        ).pack(pady=(12, 2))
+        tk.Label(
+            win,
+            text="Add a new column for a parameter in the reports, delete custom columns,\n"
+                 "or remove columns from the output file.",
+            bg=self.BG_DEEP_INDIGO, fg=self.FG_MUTED, font=("Segoe UI", 8), justify="left",
+        ).pack(pady=(0, 8))
+
+        # --- add / delete custom columns ---
+        add_card = tk.Frame(win, bg=self.BG_CARD_INDIGO, highlightthickness=1, highlightbackground="#42588A")
+        add_card.pack(fill="x", padx=16, pady=(4, 6), ipady=6)
+        tk.Label(
+            add_card, text="New column (use the exact parameter name as printed in the reports):",
+            bg=self.BG_CARD_INDIGO, fg=self.FG_LIGHT, font=("Segoe UI", 8, "bold"),
+        ).pack(anchor="w", padx=12)
+        entry_row = tk.Frame(add_card, bg=self.BG_CARD_INDIGO)
+        entry_row.pack(fill="x", pady=4)
+        entry = tk.Entry(entry_row, width=30, font=("Segoe UI", 9))
+        entry.pack(side="left", padx=(12, 6))
+
+        lst = tk.Frame(add_card, bg=self.BG_CARD_INDIGO)
+        lst.pack(fill="x", padx=4)
+
+        def delete_custom(name: str) -> None:
+            if name in self.custom_cols:
+                self.custom_cols.remove(name)
+            self.col_vars.pop(name, None)
+            refresh_custom()
+
+        def refresh_custom() -> None:
+            for w in lst.winfo_children():
+                w.destroy()
+            if not self.custom_cols:
+                tk.Label(lst, text="No custom columns yet.", bg=self.BG_CARD_INDIGO, fg=self.FG_MUTED,
+                         font=("Segoe UI", 8)).pack(anchor="w", padx=12, pady=2)
+            for c in list(self.custom_cols):
+                row = tk.Frame(lst, bg=self.BG_CARD_INDIGO)
+                row.pack(fill="x", pady=1)
+                tk.Checkbutton(
+                    row, text=c, variable=self.col_vars[c],
+                    bg=self.BG_CARD_INDIGO, fg=self.FG_LIGHT, selectcolor=self.BG_DEEP_INDIGO,
+                    activebackground=self.BG_CARD_INDIGO, activeforeground=self.FG_LIGHT,
+                    font=("Segoe UI", 8),
+                ).pack(side="left", padx=(12, 4))
+                tk.Button(
+                    row, text="Delete", command=lambda cc=c: delete_custom(cc),
+                    bg="#8A3D46", fg="white", relief="flat", font=("Segoe UI", 7, "bold"),
+                    padx=8, cursor="hand2",
+                ).pack(side="right", padx=12)
+
+        def add_custom() -> None:
+            name = entry.get().strip()
+            if not name:
+                return
+            if name in self.col_vars or name in self.custom_cols:
+                messagebox.showwarning("Duplicate", f"Column '{name}' already exists.", parent=win)
+                return
+            self.custom_cols.append(name)
+            self.col_vars[name] = tk.BooleanVar(value=True)
+            self.removed_cols.discard(name)
+            entry.delete(0, "end")
+            refresh_custom()
+
+        tk.Button(
+            entry_row, text="Add Column", command=add_custom,
+            bg=self.ACCENT_TEAL, fg="white", relief="flat", font=("Segoe UI", 8, "bold"),
+            padx=10, cursor="hand2",
+        ).pack(side="left")
+        refresh_custom()
+
+        # --- remove master/output columns ---
+        rm_card = tk.Frame(win, bg=self.BG_CARD_INDIGO, highlightthickness=1, highlightbackground="#42588A")
+        rm_card.pack(fill="both", expand=True, padx=16, pady=6, ipady=6)
+        tk.Label(
+            rm_card, text="Columns of the output file — select one or more, then Remove / Restore:",
+            bg=self.BG_CARD_INDIGO, fg=self.FG_LIGHT, font=("Segoe UI", 8, "bold"),
+        ).pack(anchor="w", padx=12, pady=(4, 4))
+
+        avail: list[str] = []
+        if self.excel_path:
+            try:
+                mdf = pd.read_excel(self.excel_path, nrows=0)
+                avail = [str(c) for c in mdf.columns]
+            except Exception:
+                avail = []
+        if not avail:
+            avail = [c for c, _, _, _, _ in SELECTIVE_CATALOG]
+
+        cols_list = tk.Listbox(
+            rm_card, selectmode="extended", bg=self.BG_DEEP_INDIGO, fg=self.FG_LIGHT,
+            font=("Segoe UI", 8), height=10, relief="flat", highlightthickness=0,
+        )
+        for c in avail:
+            cols_list.insert("end", c)
+        cols_list.pack(fill="both", expand=True, padx=12, pady=(0, 6))
+
+        removed_hint = tk.Label(
+            rm_card, text="", bg=self.BG_CARD_INDIGO, fg="#E38B8B", font=("Segoe UI", 8), wraplength=470, justify="left",
+        )
+
+        def refresh_removed() -> None:
+            for i, c in enumerate(avail):
+                cols_list.itemconfig(i, {"fg": "#E38B8B" if c in self.removed_cols else self.FG_LIGHT})
+            removed = [c for c in avail if c in self.removed_cols]
+            removed_hint.config(text=("Removed from output: " + " | ".join(removed)) if removed else "")
+
+        def remove_sel() -> None:
+            for i in cols_list.curselection():
+                self.removed_cols.add(cols_list.get(i))
+            refresh_removed()
+
+        def restore_sel() -> None:
+            for i in cols_list.curselection():
+                self.removed_cols.discard(cols_list.get(i))
+            refresh_removed()
+
+        btns = tk.Frame(rm_card, bg=self.BG_CARD_INDIGO)
+        btns.pack(pady=(0, 2))
+        tk.Button(
+            btns, text="Remove Selected from Output", command=remove_sel,
+            bg="#8A3D46", fg="white", relief="flat", font=("Segoe UI", 8, "bold"), padx=10, cursor="hand2",
+        ).pack(side="left", padx=4)
+        tk.Button(
+            btns, text="Restore Selected", command=restore_sel,
+            bg=self.ACCENT_BTN, fg=self.FG_LIGHT, relief="flat", font=("Segoe UI", 8, "bold"), padx=10, cursor="hand2",
+        ).pack(side="left", padx=4)
+        removed_hint.pack(anchor="w", padx=12, pady=(0, 4))
+        refresh_removed()
+
+        tk.Button(
+            win, text="Done", command=win.destroy,
+            bg=self.ACCENT_TEAL, fg="white", relief="flat", font=("Segoe UI", 9, "bold"), width=14, cursor="hand2",
+        ).pack(pady=(4, 12))
 
     def open_group_options_popup(self, group_key: str) -> None:
         win = tk.Toplevel(self.root)
@@ -1532,6 +1757,14 @@ class CalmIndigoLabMachine:
         ).pack(side="left")
         tk.Label(r2, textvariable=self.pdf_var, bg=self.BG_CARD_INDIGO, fg=self.FG_LIGHT, font=("Segoe UI", 9)).pack(side="left", padx=12)
 
+        r3 = tk.Frame(card_in, bg=self.BG_CARD_INDIGO)
+        r3.pack(fill="x", padx=14, pady=4)
+        tk.Button(
+            r3, text="Save Output To", command=self.pick_output_folder,
+            bg=self.ACCENT_BTN, fg=self.FG_LIGHT, relief="flat", font=("Segoe UI", 9, "bold"), width=18, cursor="hand2"
+        ).pack(side="left")
+        tk.Label(r3, textvariable=self.output_var, bg=self.BG_CARD_INDIGO, fg=self.FG_LIGHT, font=("Segoe UI", 9)).pack(side="left", padx=12)
+
         card_tests = tk.Frame(self.root, bg=self.BG_CARD_INDIGO, highlightthickness=1, highlightbackground="#42588A")
         card_tests.pack(fill="x", padx=24, pady=10, ipady=10)
 
@@ -1559,6 +1792,19 @@ class CalmIndigoLabMachine:
                 height=2,
                 cursor="hand2",
             ).grid(row=r_i, column=c_i, padx=8, pady=6)
+
+        tk.Button(
+            card_tests,
+            text="Manage Columns  —  add new column / delete columns from the output file",
+            command=self.open_manage_columns,
+            bg=self.BG_PANEL_INDIGO,
+            fg=self.FG_LIGHT,
+            activebackground="#3C548C",
+            activeforeground=self.FG_LIGHT,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(fill="x", padx=14, pady=(8, 2))
 
         footer = tk.Frame(self.root, bg=self.BG_DEEP_INDIGO)
         footer.pack(fill="x", padx=24, pady=(10, 8))
@@ -1601,12 +1847,21 @@ class CalmIndigoLabMachine:
         if p:
             self.excel_path = Path(p)
             self.excel_var.set(self.excel_path.name)
+            if self.output_dir is None:
+                self.output_dir = self.excel_path.parent
+                self.output_var.set(f"Output folder: {self.output_dir}")
 
     def pick_pdf_folder(self) -> None:
         d = filedialog.askdirectory()
         if d:
             self.pdf_dir = Path(d)
             self.pdf_var.set(self.pdf_dir.name)
+
+    def pick_output_folder(self) -> None:
+        d = filedialog.askdirectory(title="Select the folder where the output file is saved")
+        if d:
+            self.output_dir = Path(d)
+            self.output_var.set(f"Output folder: {self.output_dir}")
 
     def start_processing(self) -> None:
         if not self.excel_path or not self.pdf_dir:
@@ -1640,7 +1895,34 @@ class CalmIndigoLabMachine:
                 c for c in df.columns
                 if isinstance(c, str) and _SUBCLASS_RE.search(normalize_digits(c))
             ]
+            # columns added by the user in the Manage Columns dialog join the
+            # subclass reader when they name a subclass, otherwise they join
+            # the generic all-parameters reader below
+            for cc in list(getattr(self, "custom_cols", [])):
+                if not isinstance(cc, str) or not cc.strip():
+                    continue
+                if _SUBCLASS_RE.search(normalize_digits(cc)):
+                    if cc not in subclass_cols:
+                        subclass_cols.append(cc)
+
+            # every other user-defined master column becomes a readable
+            # parameter target, so ALL parameters (with their answers) that the
+            # user defined are read from the reports — not only the catalogue
+            catalog_cols = {c for c, _, _, _, _ in SELECTIVE_CATALOG} | {FINAL_INTERPRETATION_COLUMN}
+            identity_like = {acc_col, test_type_col} | set(name_cols)
+            user_generic_cols = [
+                c for c in df.columns
+                if isinstance(c, str) and c not in catalog_cols and c not in identity_like
+                and not _SUBCLASS_RE.search(normalize_digits(c))
+                and _flexible_label_pattern(c)
+            ]
+            for cc in list(getattr(self, "custom_cols", [])):
+                if isinstance(cc, str) and cc.strip() and cc not in user_generic_cols \
+                        and not _SUBCLASS_RE.search(normalize_digits(cc)):
+                    user_generic_cols.append(cc)
+
             selected_cols = list(selected_cols) + [c for c in subclass_cols if c not in selected_cols]
+            selected_cols = list(selected_cols) + [c for c in user_generic_cols if c not in selected_cols]
 
             bounds_map = {col: bnds for col, _, _, _, bnds in SELECTIVE_CATALOG}
             selected_set = set(selected_cols)
@@ -1791,14 +2073,39 @@ class CalmIndigoLabMachine:
                                 "interp_priority": prio,
                             })
 
+                    # generic all-parameters reader: every user-defined column
+                    # (master column or column added in Manage Columns) is read
+                    # with its answer from any report page
+                    if user_generic_cols:
+                        for col_name, unit, r1, r2, r3, snip in parse_custom_columns_three_pass(txt, extra_columns=user_generic_cols):
+                            if col_name not in selected_set:
+                                continue
+                            use_row, use_notes = _use_row_for(col_name)
+                            self.db.add_record({
+                                "file_name": pdf_file.name, "page_number": pno, "test_group": "CUSTOM",
+                                "accession_number": acc, "extracted_name": ext_name,
+                                "patient_row_index": use_row, "match_status": m_status,
+                                "column_name": col_name, "unit": unit,
+                                "read_1": r1, "read_2": r2, "read_3": r3, "final_value": r1,
+                                "source_snippet": snip, "extraction_method": method,
+                                "needs_review": False,
+                                "audit_note": "; ".join(n for n in use_notes if n),
+                            })
+
                 self.db.mark_done(str(pdf_file), pdf_file.name, sha, len(pages))
 
             out_df, trace_rows, audit_rows = build_aggregated_dataframe(
                 self.excel_path, self.backups_dir, selected_cols, self.db.all_records(),
                 patient_details_by_acc=patient_details_by_acc,
+                exclude_columns=sorted(getattr(self, "removed_cols", set())),
             )
+            # output goes where the user chose (Save Output To); default is the
+            # patient file's own folder — never the temporary _MEI folder
+            out_dir = self.output_dir or (self.excel_path.parent if self.excel_path else self.outputs_dir)
+            out_dir = Path(out_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
             saved_path, msg = export_complete_file(
-                self.format_var.get(), out_df, trace_rows, audit_rows, self.outputs_dir
+                self.format_var.get(), out_df, trace_rows, audit_rows, out_dir
             )
 
             self.root.after(0, lambda: self.status_var.set("Completed"))
